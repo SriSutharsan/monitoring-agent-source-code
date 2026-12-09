@@ -70,6 +70,7 @@ public sealed class RemoteExecutionService
     private string _activeP2pSessionId;
     private byte[] _latestJpegBytes;
     private long _lastDirectRequestTicks;
+    private readonly PortBridgeServer _portBridge;
 
     public RemoteExecutionService(HttpClient http, ApiOptions options, ICredentialStore credentials,
         RegistrationManager registration, DeviceIdentityService identity, ILogger<RemoteExecutionService> log)
@@ -81,6 +82,7 @@ public sealed class RemoteExecutionService
         _identity = identity;
         _log = log;
         _baseUri = ApiClient.ValidateBaseUrl(options);
+        _portBridge = new PortBridgeServer(_http, _baseUri, _log);
 
         try
         {
@@ -151,6 +153,12 @@ public sealed class RemoteExecutionService
 
                 _ = Task.Run(() => ExecuteCommandAsync(deviceId, cred.Secret, id, command, shellType, ct), ct);
             }
+        }
+
+        // 3. Process active hardware port bridges
+        if (root.TryGetProperty("tunnels", out var tunElem))
+        {
+            _portBridge.SyncTunnels(deviceId, cred.Secret, tunElem, ct);
         }
 
         // 2. Process remote desktop session
