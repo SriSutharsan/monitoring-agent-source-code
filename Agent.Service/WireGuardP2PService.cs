@@ -46,6 +46,61 @@ public static class WireGuardHelper
     [DllImport("wireguard.dll", EntryPoint = "WireGuardSetConfiguration", SetLastError = true)]
     private static extern bool WireGuardSetConfiguration(IntPtr adapter, byte[] config, uint bytes);
 
+    [DllImport("wireguard.dll", EntryPoint = "WireGuardGetConfiguration", SetLastError = true)]
+    private static extern bool WireGuardGetConfiguration(IntPtr adapter, byte[] config, ref uint bytes);
+
+    public static (ulong TxBytes, ulong RxBytes, ulong LastHandshake) GetPeerStats()
+    {
+        lock (_adapterLock)
+        {
+            if (_adapterHandle == IntPtr.Zero) return (0, 0, 0);
+            try
+            {
+                uint size = 4096;
+                byte[] buf = new byte[size];
+                if (WireGuardGetConfiguration(_adapterHandle, buf, ref size) && size >= 80 + 136)
+                {
+                    uint peersCount = BitConverter.ToUInt32(buf, 72);
+                    if (peersCount >= 1)
+                    {
+                        ulong tx = BitConverter.ToUInt64(buf, 80 + 104);
+                        ulong rx = BitConverter.ToUInt64(buf, 80 + 112);
+                        ulong hs = BitConverter.ToUInt64(buf, 80 + 120);
+                        return (tx, rx, hs);
+                    }
+                }
+            }
+            catch { }
+            return (0, 0, 0);
+        }
+    }
+
+    public static void EnsureFirewallRules(ushort udpPort)
+    {
+        try
+        {
+            RunProcess("netsh.exe", $"advfirewall firewall delete rule name=\"EndpointRMM_WG_{udpPort}\"", null);
+            RunProcess("netsh.exe", $"advfirewall firewall add rule name=\"EndpointRMM_WG_{udpPort}\" dir=in action=allow protocol=UDP localport={udpPort}", null);
+            RunProcess("netsh.exe", $"advfirewall firewall delete rule name=\"EndpointRMM_ICMP\"", null);
+            RunProcess("netsh.exe", $"advfirewall firewall add rule name=\"EndpointRMM_ICMP\" dir=in action=allow protocol=icmpv4:8,any", null);
+        }
+        catch { }
+    }
+
+    public static string ChooseBestEndpoint(List<string> myEndpoints, List<string> peerEndpoints)
+    {
+        if (peerEndpoints == null || peerEndpoints.Count == 0) return null;
+        string myPubIp = myEndpoints?.FirstOrDefault()?.Split(':')[0];
+        string peerPubIp = peerEndpoints[0].Split(':')[0];
+
+        // If both laptops are behind the same public IP (same router/Wi-Fi), prefer LAN IP to avoid Hairpin NAT block
+        if (!string.IsNullOrEmpty(myPubIp) && myPubIp == peerPubIp && peerEndpoints.Count > 1)
+        {
+            return peerEndpoints[1];
+        }
+        return peerEndpoints[0];
+    }
+
     public static void EnsureDllPresent()
     {
         string dllPath = Path.Combine(AppContext.BaseDirectory, "wireguard.dll");
@@ -228,6 +283,7 @@ public static class WireGuardHelper
     private static void ConfigureAdapterIpAndRoutes(string localIp, string[] allowedCidrs)
     {
         RunProcess("netsh.exe", $"interface ip set address name=\"{AdapterName}\" static {localIp} 255.255.255.0", null);
+        Thread.Sleep(500);
         if (allowedCidrs != null)
         {
             foreach (var cidr in allowedCidrs)
@@ -548,6 +604,7 @@ public sealed class WireGuardP2PServer
 
     private async Task SetupBAsync(string deviceId, string secret, string linkId, CancellationToken ct)
     {
+        WireGuardHelper.EnsureFirewallRules(ListenPort);
         (_bPrivateKey, _bPublicKey) = WireGuardHelper.GenerateKeyPair();
         var endpoints = await WireGuardHelper.DiscoverEndpointsAsync(ListenPort).ConfigureAwait(false);
 
@@ -659,11 +716,12 @@ public static class WireGuardP2PClient
             return 1;
         }
 
-        string chosenEndpoint = bEndpoints[0];
+        string chosenEndpoint = WireGuardHelper.ChooseBestEndpoint(aEndpoints, bEndpoints);
         string cleanIp = (targetSubnet ?? "").Split('/')[0];
 
         try
         {
+            WireGuardHelper.EnsureFirewallRules(ListenPort);
             WireGuardHelper.StartTunnel(
                 aPriv,
                 ListenPort,
@@ -681,7 +739,7 @@ public static class WireGuardP2PClient
 
         Console.WriteLine("====================================================================");
         Console.WriteLine("  [OK] Direct P2P Tunnel Active! (0 Server Load, Zero External Apps)");
-        Console.WriteLine($"  Peer Endpoint:  {chosenEndpoint}");
+        Console.WriteLine($"  Peer Endpoint:  {chosenEndpoint} (All handles: {string.Join(", ", bEndpoints)})");
         Console.WriteLine($"  Routed Target:  {targetSubnet} (All TCP/UDP Ports & Ping)");
         Console.WriteLine($"  Test now:       ping {cleanIp}");
         Console.WriteLine($"  Or point your software directly to: {cleanIp}");
@@ -690,9 +748,32 @@ public static class WireGuardP2PClient
 
         try
         {
+            bool handshakeLogged = false;
+            int epIndex = Math.Max(0, bEndpoints.IndexOf(chosenEndpoint));
+            int ticksNoHandshake = 0;
+
             while (!ct.IsCancellationRequested)
             {
                 await Task.Delay(1000, ct).ConfigureAwait(false);
+                var (tx, rx, hs) = WireGuardHelper.GetPeerStats();
+                if (hs > 0 && !handshakeLogged)
+                {
+                    handshakeLogged = true;
+                    Console.WriteLine($"[OK] WireGuard Handshake Confirmed! (Tx: {tx} B, Rx: {rx} B) -> You can ping {cleanIp} now!");
+                }
+                else if (hs == 0 && bEndpoints.Count > 1)
+                {
+                    ticksNoHandshake++;
+                    if (ticksNoHandshake >= 5)
+                    {
+                        ticksNoHandshake = 0;
+                        epIndex = (epIndex + 1) % bEndpoints.Count;
+                        string nextEp = bEndpoints[epIndex];
+                        Console.WriteLine($"[*] No handshake yet on {chosenEndpoint}, trying alternate endpoint: {nextEp}");
+                        chosenEndpoint = nextEp;
+                        WireGuardHelper.UpdatePeer(aPriv, ListenPort, bPub, nextEp, new[] { "10.200.0.1/32", targetSubnet });
+                    }
+                }
             }
         }
         catch (OperationCanceledException) { }
