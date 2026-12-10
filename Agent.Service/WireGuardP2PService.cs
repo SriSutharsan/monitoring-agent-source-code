@@ -90,14 +90,24 @@ public static class WireGuardHelper
     public static string ChooseBestEndpoint(List<string> myEndpoints, List<string> peerEndpoints)
     {
         if (peerEndpoints == null || peerEndpoints.Count == 0) return null;
-        string myPubIp = myEndpoints?.FirstOrDefault()?.Split(':')[0];
-        string peerPubIp = peerEndpoints[0].Split(':')[0];
 
-        // If both laptops are behind the same public IP (same router/Wi-Fi), prefer LAN IP to avoid Hairpin NAT block
-        if (!string.IsNullOrEmpty(myPubIp) && myPubIp == peerPubIp && peerEndpoints.Count > 1)
+        // 1. If both laptops have a global IPv6 endpoint ([2401:...]:port), prefer IPv6 to bypass IPv4 CGNAT!
+        bool myHasV6 = myEndpoints?.Any(e => e.StartsWith("[")) == true;
+        string peerV6 = peerEndpoints.FirstOrDefault(e => e.StartsWith("["));
+        if (myHasV6 && !string.IsNullOrEmpty(peerV6))
         {
-            return peerEndpoints[1];
+            return peerV6;
         }
+
+        // 2. If both laptops share the same IPv4 public IP (same router/Wi-Fi), prefer LAN IPv4 to avoid Hairpin NAT block
+        string myPubV4 = myEndpoints?.FirstOrDefault(e => !e.StartsWith("["))?.Split(':')[0];
+        string peerPubV4 = peerEndpoints.FirstOrDefault(e => !e.StartsWith("["))?.Split(':')[0];
+        if (!string.IsNullOrEmpty(myPubV4) && myPubV4 == peerPubV4)
+        {
+            string lanV4 = peerEndpoints.FirstOrDefault(e => !e.StartsWith("[") && !e.StartsWith(peerPubV4 + ":"));
+            if (!string.IsNullOrEmpty(lanV4)) return lanV4;
+        }
+
         return peerEndpoints[0];
     }
 
@@ -332,16 +342,24 @@ public static class WireGuardHelper
             int pOff = 80;
             // Flags: HAS_PUBLIC_KEY (1) | HAS_PERSISTENT_KEEPALIVE (4) | REPLACE_ALLOWED_IPS (32) = 37
             uint peerFlags = 1 | 4 | 32;
-            if (!string.IsNullOrWhiteSpace(peerEndpoint))
+            if (!string.IsNullOrWhiteSpace(peerEndpoint) && TryParseEndpoint(peerEndpoint, out var epIp, out ushort epPort))
             {
-                var epParts = peerEndpoint.Split(':');
-                if (epParts.Length == 2 && IPAddress.TryParse(epParts[0], out var epIp) && ushort.TryParse(epParts[1], out ushort epPort))
+                peerFlags |= 8; // HAS_ENDPOINT
+                if (epIp.AddressFamily == AddressFamily.InterNetwork)
                 {
-                    peerFlags |= 8; // HAS_ENDPOINT
                     BitConverter.GetBytes((ushort)2).CopyTo(buf, pOff + 76); // AF_INET
                     buf[pOff + 78] = (byte)(epPort >> 8);
                     buf[pOff + 79] = (byte)(epPort & 0xFF);
                     Buffer.BlockCopy(epIp.GetAddressBytes(), 0, buf, pOff + 80, 4);
+                }
+                else if (epIp.AddressFamily == AddressFamily.InterNetworkV6)
+                {
+                    BitConverter.GetBytes((ushort)23).CopyTo(buf, pOff + 76); // AF_INET6 on Windows
+                    buf[pOff + 78] = (byte)(epPort >> 8);
+                    buf[pOff + 79] = (byte)(epPort & 0xFF);
+                    // +80..83: sin6_flowinfo = 0
+                    Buffer.BlockCopy(epIp.GetAddressBytes(), 0, buf, pOff + 84, 16);
+                    // +100..103: sin6_scope_id = 0
                 }
             }
 
@@ -385,9 +403,51 @@ public static class WireGuardHelper
         }
     }
 
+    private static bool TryParseEndpoint(string endpoint, out IPAddress ip, out ushort port)
+    {
+        ip = null;
+        port = 0;
+        if (string.IsNullOrWhiteSpace(endpoint)) return false;
+
+        if (endpoint.StartsWith("["))
+        {
+            int closeIdx = endpoint.IndexOf("]:");
+            if (closeIdx > 1)
+            {
+                string ipStr = endpoint.Substring(1, closeIdx - 1);
+                string portStr = endpoint.Substring(closeIdx + 2);
+                return IPAddress.TryParse(ipStr, out ip) && ushort.TryParse(portStr, out port);
+            }
+            return false;
+        }
+
+        int lastColon = endpoint.LastIndexOf(':');
+        if (lastColon > 0)
+        {
+            string ipStr = endpoint.Substring(0, lastColon);
+            string portStr = endpoint.Substring(lastColon + 1);
+            return IPAddress.TryParse(ipStr, out ip) && ushort.TryParse(portStr, out port);
+        }
+        return false;
+    }
+
     public static async Task<List<string>> DiscoverEndpointsAsync(int localUdpPort)
     {
         var endpoints = new List<string>();
+
+        // 1. Try IPv6 global unicast (bypasses IPv4 CGNAT on 4G/5G hotspots!)
+        string stunV6 = await ProbeStunV6Async(localUdpPort, "stun.l.google.com", 19302).ConfigureAwait(false);
+        if (!string.IsNullOrEmpty(stunV6))
+        {
+            endpoints.Add(stunV6);
+        }
+        foreach (var v6 in GetGlobalIpv6Addresses())
+        {
+            string ep6 = $"[{v6}]:{localUdpPort}";
+            if (!endpoints.Contains(ep6)) endpoints.Add(ep6);
+        }
+
+        // 2. Try IPv4 STUN + LAN IPv4 (gateway-facing NICs first)
         string stunEp = await ProbeStunAsync(localUdpPort, "stun.l.google.com", 19302).ConfigureAwait(false)
                      ?? await ProbeStunAsync(localUdpPort, "stun.cloudflare.com", 3478).ConfigureAwait(false);
         if (!string.IsNullOrEmpty(stunEp))
@@ -401,6 +461,93 @@ public static class WireGuardHelper
             if (!endpoints.Contains(localEp)) endpoints.Add(localEp);
         }
         return endpoints;
+    }
+
+    private static async Task<string> ProbeStunV6Async(int localUdpPort, string stunHost, int stunPort)
+    {
+        try
+        {
+            var addrs = await Dns.GetHostAddressesAsync(stunHost).ConfigureAwait(false);
+            var ipv6 = addrs.FirstOrDefault(a => a.AddressFamily == AddressFamily.InterNetworkV6);
+            if (ipv6 == null) return null;
+
+            using var udp = new UdpClient(localUdpPort, AddressFamily.InterNetworkV6);
+            udp.Client.ReceiveTimeout = 2000;
+
+            var txId = new byte[12];
+            using (var rng = RandomNumberGenerator.Create()) { rng.GetBytes(txId); }
+
+            var req = new byte[20];
+            req[0] = 0x00; req[1] = 0x01;
+            req[4] = 0x21; req[5] = 0x12; req[6] = 0xA4; req[7] = 0x42;
+            Buffer.BlockCopy(txId, 0, req, 8, 12);
+
+            await udp.SendAsync(req, req.Length, new IPEndPoint(ipv6, stunPort)).ConfigureAwait(false);
+
+            var recvTask = udp.ReceiveAsync();
+            if (await Task.WhenAny(recvTask, Task.Delay(2000)).ConfigureAwait(false) != recvTask) return null;
+
+            byte[] resp = recvTask.Result.Buffer;
+            if (resp.Length < 20) return null;
+
+            int pos = 20;
+            while (pos + 4 <= resp.Length)
+            {
+                int attrType = (resp[pos] << 8) | resp[pos + 1];
+                int attrLen = (resp[pos + 2] << 8) | resp[pos + 3];
+                pos += 4;
+                if (pos + attrLen > resp.Length) break;
+
+                if ((attrType == 0x0020 || attrType == 0x0001) && attrLen >= 20 && resp[pos + 1] == 0x02)
+                {
+                    int port = (resp[pos + 2] << 8) | resp[pos + 3];
+                    var ipBytes = new byte[16];
+                    Buffer.BlockCopy(resp, pos + 4, ipBytes, 0, 16);
+
+                    if (attrType == 0x0020)
+                    {
+                        port ^= 0x2112;
+                        for (int i = 0; i < 4; i++) ipBytes[i] ^= req[4 + i];
+                        for (int i = 4; i < 16; i++) ipBytes[i] ^= txId[i - 4];
+                    }
+
+                    return $"[{new IPAddress(ipBytes)}]:{port}";
+                }
+                pos += (attrLen + 3) & ~3;
+            }
+        }
+        catch { }
+        return null;
+    }
+
+    private static List<string> GetGlobalIpv6Addresses()
+    {
+        var ips = new List<string>();
+        try
+        {
+            foreach (var ni in NetworkInterface.GetAllNetworkInterfaces())
+            {
+                if (ni.OperationalStatus != OperationalStatus.Up) continue;
+                if (ni.Name.IndexOf(AdapterName, StringComparison.OrdinalIgnoreCase) >= 0) continue;
+                foreach (var addr in ni.GetIPProperties().UnicastAddresses)
+                {
+                    if (addr.Address.AddressFamily == AddressFamily.InterNetworkV6
+                        && !addr.Address.IsIPv6LinkLocal
+                        && !addr.Address.IsIPv6SiteLocal
+                        && !IPAddress.IsLoopback(addr.Address))
+                    {
+                        byte firstByte = addr.Address.GetAddressBytes()[0];
+                        // Global unicast IPv6 starts with 2000::/3 (0x20..0x3f)
+                        if ((firstByte & 0xE0) == 0x20)
+                        {
+                            ips.Add(addr.Address.ToString());
+                        }
+                    }
+                }
+            }
+        }
+        catch { }
+        return ips;
     }
 
     private static async Task<string> ProbeStunAsync(int localUdpPort, string stunHost, int stunPort)
@@ -469,25 +616,33 @@ public static class WireGuardHelper
 
     private static List<string> GetLocalIpv4Addresses()
     {
-        var ips = new List<string>();
+        var gatewayIps = new List<string>();
+        var isolatedIps = new List<string>();
         try
         {
             foreach (var ni in NetworkInterface.GetAllNetworkInterfaces())
             {
                 if (ni.OperationalStatus != OperationalStatus.Up) continue;
                 if (ni.Name.IndexOf(AdapterName, StringComparison.OrdinalIgnoreCase) >= 0) continue;
-                foreach (var addr in ni.GetIPProperties().UnicastAddresses)
+                var props = ni.GetIPProperties();
+                bool hasGateway = props.GatewayAddresses.Any(g => g.Address.AddressFamily == AddressFamily.InterNetwork && !g.Address.Equals(IPAddress.Any));
+                foreach (var addr in props.UnicastAddresses)
                 {
                     if (addr.Address.AddressFamily == AddressFamily.InterNetwork)
                     {
                         string ipStr = addr.Address.ToString();
-                        if (!ipStr.StartsWith("127.") && !ipStr.StartsWith("169.254.") && !ipStr.StartsWith("10.200.0.")) ips.Add(ipStr);
+                        if (!ipStr.StartsWith("127.") && !ipStr.StartsWith("169.254.") && !ipStr.StartsWith("10.200.0."))
+                        {
+                            if (hasGateway) gatewayIps.Add(ipStr);
+                            else isolatedIps.Add(ipStr);
+                        }
                     }
                 }
             }
         }
         catch { }
-        return ips;
+        gatewayIps.AddRange(isolatedIps);
+        return gatewayIps;
     }
 
     private static string RunProcess(string fileName, string args, string stdin)
@@ -529,6 +684,7 @@ public sealed class WireGuardP2PServer
     private string _activeLinkId;
     private string _bPrivateKey;
     private string _bPublicKey;
+    private List<string> _bEndpoints;
     private string _configuredAPubKey;
     private bool _isSettingUp;
 
@@ -558,11 +714,16 @@ public sealed class WireGuardP2PServer
         string linkId = item.GetProperty("link_id").GetString();
         string status = item.TryGetProperty("status", out var st) ? st.GetString() : "pending";
         string aPubKey = item.TryGetProperty("a_public_key", out var apk) && apk.ValueKind == JsonValueKind.String ? apk.GetString() : null;
-        string aEndpoint = null;
-        if (item.TryGetProperty("a_endpoints", out var aeps) && aeps.ValueKind == JsonValueKind.Array && aeps.GetArrayLength() > 0)
+        var aEndpointsList = new List<string>();
+        if (item.TryGetProperty("a_endpoints", out var aeps) && aeps.ValueKind == JsonValueKind.Array)
         {
-            aEndpoint = aeps[0].GetString();
+            foreach (var ae in aeps.EnumerateArray())
+            {
+                var s = ae.GetString();
+                if (!string.IsNullOrEmpty(s)) aEndpointsList.Add(s);
+            }
         }
+        string aEndpoint = WireGuardHelper.ChooseBestEndpoint(_bEndpoints, aEndpointsList);
 
         if (status == "closed") return;
 
@@ -606,7 +767,8 @@ public sealed class WireGuardP2PServer
     {
         WireGuardHelper.EnsureFirewallRules(ListenPort);
         (_bPrivateKey, _bPublicKey) = WireGuardHelper.GenerateKeyPair();
-        var endpoints = await WireGuardHelper.DiscoverEndpointsAsync(ListenPort).ConfigureAwait(false);
+        _bEndpoints = await WireGuardHelper.DiscoverEndpointsAsync(ListenPort).ConfigureAwait(false);
+        var endpoints = _bEndpoints;
 
         WireGuardHelper.StartTunnel(_bPrivateKey, ListenPort, "10.200.0.1");
         WireGuardHelper.ConfigureWindowsNat(true, _log);
