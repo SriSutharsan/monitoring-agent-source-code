@@ -63,6 +63,30 @@ public static class Program
         var options = new AgentOptions();
         config.GetSection(AgentOptions.SectionName).Bind(options);
 
+        // Standalone WireGuard P2P IP Client Mode (Laptop A): Agent.Service.exe --connect <linkId> --token <clientSecret>
+        int connIdx = Array.IndexOf(args, "--connect");
+        if (connIdx >= 0 && connIdx + 1 < args.Length)
+        {
+            string linkId = args[connIdx + 1];
+            int tokIdx = Array.IndexOf(args, "--token");
+            string token = (tokIdx >= 0 && tokIdx + 1 < args.Length) ? args[tokIdx + 1] : null;
+            int srvIdx = Array.IndexOf(args, "--server");
+            string serverUrl = (srvIdx >= 0 && srvIdx + 1 < args.Length)
+                ? args[srvIdx + 1]
+                : (!string.IsNullOrWhiteSpace(options.Api?.BaseUrl) ? options.Api.BaseUrl : "https://rmm.voyagermarine.online");
+
+            if (string.IsNullOrEmpty(token))
+            {
+                Console.Error.WriteLine("Usage: Agent.Service.exe --connect <linkId> --token <clientSecret>");
+                return 2;
+            }
+
+            using var cts = new CancellationTokenSource();
+            Console.CancelKeyPress += (_, e) => { e.Cancel = true; cts.Cancel(); };
+            var baseUri = new Uri(serverUrl.TrimEnd('/') + "/");
+            return WireGuardP2PClient.RunAsync(baseUri, linkId, token, cts.Token).GetAwaiter().GetResult();
+        }
+
         // Standalone Port Bridge Client Mode (Laptop A): Agent.Service.exe --bridge <tunnelId> --token <bridgeSecret>
         int bridgeIdx = Array.IndexOf(args, "--bridge");
         if (bridgeIdx >= 0 && bridgeIdx + 1 < args.Length)

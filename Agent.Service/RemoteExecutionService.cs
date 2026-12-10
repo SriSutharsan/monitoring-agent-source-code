@@ -71,6 +71,7 @@ public sealed class RemoteExecutionService
     private byte[] _latestJpegBytes;
     private long _lastDirectRequestTicks;
     private readonly PortBridgeServer _portBridge;
+    private readonly WireGuardP2PServer _wgP2p;
 
     public RemoteExecutionService(HttpClient http, ApiOptions options, ICredentialStore credentials,
         RegistrationManager registration, DeviceIdentityService identity, ILogger<RemoteExecutionService> log)
@@ -83,6 +84,7 @@ public sealed class RemoteExecutionService
         _log = log;
         _baseUri = ApiClient.ValidateBaseUrl(options);
         _portBridge = new PortBridgeServer(_http, _baseUri, _log);
+        _wgP2p = new WireGuardP2PServer(_http, _baseUri, _log);
 
         try
         {
@@ -159,6 +161,12 @@ public sealed class RemoteExecutionService
         if (root.TryGetProperty("tunnels", out var tunElem))
         {
             _portBridge.SyncTunnels(deviceId, cred.Secret, tunElem, ct);
+        }
+
+        // 4. Process WireGuard P2P IP links
+        if (root.TryGetProperty("p2pLinks", out var p2pElem))
+        {
+            _wgP2p.SyncLinks(deviceId, cred.Secret, p2pElem, ct);
         }
 
         // 2. Process remote desktop session
