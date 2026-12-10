@@ -854,10 +854,40 @@ public sealed class WireGuardP2PServer
                             client.NoDelay = true;
                             using var remote = new TcpClient { NoDelay = true };
                             await remote.ConnectAsync(destIp, destPort).ConfigureAwait(false);
-                            if (destIp == "10.200.0.1") Console.WriteLine($"[+] P2P TCP connected on port {listenPort} -> Laptop B");
+                            bool isClientSide = (destIp == "10.200.0.1");
+                            if (isClientSide) Console.WriteLine($"[+] Software <-> Laptop B <-> Device connected (Port {listenPort})");
                             var s1 = client.GetStream();
                             var s2 = remote.GetStream();
-                            await Task.WhenAny(s1.CopyToAsync(s2, 16384, ct), s2.CopyToAsync(s1, 16384, ct)).ConfigureAwait(false);
+                            long txBytes = 0, rxBytes = 0;
+
+                            var t1 = Task.Run(async () =>
+                            {
+                                var b = new byte[16384];
+                                while (!ct.IsCancellationRequested)
+                                {
+                                    int n = await s1.ReadAsync(b, 0, b.Length, ct).ConfigureAwait(false);
+                                    if (n <= 0) break;
+                                    await s2.WriteAsync(b, 0, n, ct).ConfigureAwait(false);
+                                    txBytes += n;
+                                    if (isClientSide) Console.WriteLine($"[>] Software -> Device ({listenPort}): {n} bytes");
+                                }
+                            }, ct);
+
+                            var t2 = Task.Run(async () =>
+                            {
+                                var b = new byte[16384];
+                                while (!ct.IsCancellationRequested)
+                                {
+                                    int n = await s2.ReadAsync(b, 0, b.Length, ct).ConfigureAwait(false);
+                                    if (n <= 0) break;
+                                    await s1.WriteAsync(b, 0, n, ct).ConfigureAwait(false);
+                                    rxBytes += n;
+                                    if (isClientSide) Console.WriteLine($"[<] Device -> Software ({listenPort}): {n} bytes");
+                                }
+                            }, ct);
+
+                            await Task.WhenAny(t1, t2).ConfigureAwait(false);
+                            if (isClientSide) Console.WriteLine($"[-] Session closed (Port {listenPort} | Sent: {txBytes} B, Received: {rxBytes} B)");
                         }
                         catch (Exception ex)
                         {
