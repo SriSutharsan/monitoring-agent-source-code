@@ -274,7 +274,8 @@ public sealed class PortBridgeServer
                 _log.LogDebug(ex, "Tunnel relay error for {Id}", tunnel.TunnelId);
             }
 
-            try { await Task.Delay(hadTraffic ? 60 : 300, ct).ConfigureAwait(false); }
+            bool hasActiveSockets = !tunnel.RelaySockets.IsEmpty;
+            try { await Task.Delay(hadTraffic ? 15 : (hasActiveSockets ? 35 : 300), ct).ConfigureAwait(false); }
             catch (OperationCanceledException) { break; }
         }
     }
@@ -519,6 +520,7 @@ public static class PortBridgeClient
         CancellationToken ct)
     {
         string connId = Guid.NewGuid().ToString("N").Substring(0, 12);
+        Console.WriteLine($"[+] Software connected ({connId}) -> opening relay to Laptop B...");
         localClient.NoDelay = true;
         var stream = localClient.GetStream();
         sockets[connId] = localClient;
@@ -543,6 +545,7 @@ public static class PortBridgeClient
         catch { }
         finally
         {
+            Console.WriteLine($"[-] Software disconnected ({connId})");
             outgoing.Enqueue(new { connId = connId, eventType = "close", payloadB64 = (string)null });
             sockets.TryRemove(connId, out _);
             streams.TryRemove(connId, out _);
@@ -600,10 +603,12 @@ public static class PortBridgeClient
                             if (evType == "data" && !string.IsNullOrEmpty(b64) && streams.TryGetValue(connId, out var s))
                             {
                                 byte[] bytes = Convert.FromBase64String(b64);
+                                Console.WriteLine($"[<] Device -> Software ({connId}): {bytes.Length} bytes");
                                 await s.WriteAsync(bytes, 0, bytes.Length, ct).ConfigureAwait(false);
                             }
                             else if (evType == "close" && sockets.TryRemove(connId, out var c))
                             {
+                                Console.WriteLine($"[x] Remote closed ({connId})");
                                 streams.TryRemove(connId, out _);
                                 try { c.Close(); } catch { }
                             }
@@ -613,7 +618,8 @@ public static class PortBridgeClient
             }
             catch { }
 
-            try { await Task.Delay(hadTraffic ? 60 : 250, ct).ConfigureAwait(false); }
+            bool hasActiveSockets = !sockets.IsEmpty;
+            try { await Task.Delay(hadTraffic ? 15 : (hasActiveSockets ? 35 : 250), ct).ConfigureAwait(false); }
             catch { break; }
         }
     }
