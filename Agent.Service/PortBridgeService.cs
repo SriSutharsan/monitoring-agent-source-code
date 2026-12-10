@@ -404,14 +404,30 @@ public static class PortBridgeClient
         // Probe if direct P2P TCP endpoint is reachable
         string directEndpoint = await ProbeDirectEndpointAsync(p2pEndpoints).ConfigureAwait(false);
 
-        var listener = new TcpListener(IPAddress.Loopback, localPort);
+        bool boundTargetIp = false;
+        if (!string.IsNullOrEmpty(targetIp) && targetIp != "127.0.0.1" && IPAddress.TryParse(targetIp, out _))
+        {
+            try
+            {
+                var (priv, _) = WireGuardHelper.GenerateKeyPair();
+                WireGuardHelper.StartTunnel(priv, 51822, targetIp);
+                boundTargetIp = true;
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine($"[!] Could not bind {targetIp} locally (run as Administrator to use {targetIp}; falling back to 127.0.0.1): {ex.Message}");
+            }
+        }
+
+        var listener = new TcpListener(boundTargetIp ? IPAddress.Any : IPAddress.Loopback, localPort);
         listener.Start();
 
+        string activeIp = boundTargetIp ? targetIp : "127.0.0.1";
         Console.WriteLine("====================================================================");
         Console.WriteLine($"  [OK] Hardware Port Bridge Active!");
         Console.WriteLine($"  Mode:   {(directEndpoint != null ? $"P2P Direct ({directEndpoint}) - 0 Server Load" : "HTTPS Mediator Relay (NAT Traversal)")}");
-        Console.WriteLine($"  Local:  127.0.0.1:{localPort}  --->  Remote: {targetIp}:{targetPort}");
-        Console.WriteLine($"  Point your software to IP: 127.0.0.1, Port: {localPort}");
+        Console.WriteLine($"  Local:  {activeIp}:{localPort}  --->  Remote: {targetIp}:{targetPort}");
+        Console.WriteLine($"  Point your software directly to IP: {activeIp}, Port: {localPort}");
         Console.WriteLine("  Press Ctrl+C to close the bridge.");
         Console.WriteLine("====================================================================");
 
@@ -442,6 +458,7 @@ public static class PortBridgeClient
         }
 
         listener.Stop();
+        if (boundTargetIp) WireGuardHelper.StopTunnel();
         return 0;
     }
 
