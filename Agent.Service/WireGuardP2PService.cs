@@ -8,6 +8,8 @@ using System.Net.Http;
 using System.Net.Http.Headers;
 using System.Net.NetworkInformation;
 using System.Net.Sockets;
+using System.Numerics;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -18,85 +20,295 @@ using Microsoft.Extensions.Logging;
 namespace Agent.Service;
 
 /// <summary>
-/// Pure C# RFC 5389 STUN client + WireGuard manager for zero-server-load P2P IP/Subnet tunneling.
+/// Embedded WireGuardNT (wireguard.dll) + pure C# X25519 + RFC 5389 STUN client.
+/// Zero external applications or MSI installers required.
 /// </summary>
 public static class WireGuardHelper
 {
-    public const string TunnelName = "rmm_p2p";
-    private const string WgDir = @"C:\Program Files\WireGuard";
-    public static string WgExe => Path.Combine(WgDir, "wg.exe");
-    public static string WireGuardExe => Path.Combine(WgDir, "wireguard.exe");
+    public const string AdapterName = "Endpoint RMM Tunnel";
+    public const string TunnelType = "WireGuard";
 
-    public static async Task EnsureInstalledAsync(ILogger log = null)
+    private static IntPtr _adapterHandle = IntPtr.Zero;
+    private static readonly object _adapterLock = new();
+
+    [DllImport("wireguard.dll", EntryPoint = "WireGuardCreateAdapter", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern IntPtr WireGuardCreateAdapter(string name, string tunnelType, IntPtr requestedGuid);
+
+    [DllImport("wireguard.dll", EntryPoint = "WireGuardOpenAdapter", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern IntPtr WireGuardOpenAdapter(string name);
+
+    [DllImport("wireguard.dll", EntryPoint = "WireGuardCloseAdapter")]
+    private static extern void WireGuardCloseAdapter(IntPtr adapter);
+
+    [DllImport("wireguard.dll", EntryPoint = "WireGuardSetAdapterState", SetLastError = true)]
+    private static extern bool WireGuardSetAdapterState(IntPtr adapter, int state);
+
+    [DllImport("wireguard.dll", EntryPoint = "WireGuardSetConfiguration", SetLastError = true)]
+    private static extern bool WireGuardSetConfiguration(IntPtr adapter, byte[] config, uint bytes);
+
+    public static void EnsureDllPresent()
     {
-        if (File.Exists(WgExe) && File.Exists(WireGuardExe)) return;
-
-        string msiPath = Path.Combine(AppContext.BaseDirectory, "wireguard-amd64.msi");
-        if (!File.Exists(msiPath))
+        string dllPath = Path.Combine(AppContext.BaseDirectory, "wireguard.dll");
+        if (!File.Exists(dllPath))
         {
-            throw new FileNotFoundException("WireGuard is not installed and wireguard-amd64.msi was not found next to Agent.Service.exe.");
-        }
-
-        log?.LogInformation("Installing WireGuard silently from {Path}...", msiPath);
-        Console.WriteLine("[*] Installing WireGuard driver (one-time silent setup)...");
-        var psi = new ProcessStartInfo
-        {
-            FileName = "msiexec.exe",
-            Arguments = $"/i \"{msiPath}\" /qn /norestart DO_NOT_LAUNCH=1",
-            UseShellExecute = false,
-            CreateNoWindow = true
-        };
-        using var proc = Process.Start(psi);
-        if (proc != null)
-        {
-            await Task.Run(() => proc.WaitForExit(120000)).ConfigureAwait(false);
-        }
-
-        if (!File.Exists(WgExe) || !File.Exists(WireGuardExe))
-        {
-            throw new InvalidOperationException("WireGuard silent installation did not complete. Ensure Agent runs as Administrator.");
+            throw new FileNotFoundException("Embedded wireguard.dll was not found next to Agent.Service.exe.");
         }
     }
 
-    public static (string PrivateKey, string PublicKey) GenerateKeyPair()
+    public static (string PrivateKeyBase64, string PublicKeyBase64) GenerateKeyPair()
     {
-        string priv = RunProcess(WgExe, "genkey", null).Trim();
-        string pub = RunProcess(WgExe, "pubkey", priv + "\n").Trim();
-        return (priv, pub);
+        var priv = new byte[32];
+        using (var rng = RandomNumberGenerator.Create())
+        {
+            rng.GetBytes(priv);
+        }
+        // RFC 7748 clamping
+        priv[0] &= 248;
+        priv[31] &= 127;
+        priv[31] |= 64;
+
+        var pub = X25519BasePointMultiply(priv);
+        return (Convert.ToBase64String(priv), Convert.ToBase64String(pub));
     }
 
-    public static string GetConfigPath()
+    /// <summary>
+    /// RFC 7748 Curve25519 scalar multiplication with base point u = 9.
+    /// </summary>
+    private static byte[] X25519BasePointMultiply(byte[] kBytes)
     {
-        string dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "EndpointMonitoringAgent", "wg");
-        if (!Directory.Exists(dir)) Directory.CreateDirectory(dir);
-        return Path.Combine(dir, $"{TunnelName}.conf");
+        BigInteger p = (BigInteger.One << 255) - 19;
+        BigInteger a24 = new BigInteger(121665);
+
+        byte[] clamped = (byte[])kBytes.Clone();
+        clamped[0] &= 248;
+        clamped[31] &= 127;
+        clamped[31] |= 64;
+
+        // Little-endian unsigned BigInteger
+        byte[] le = new byte[33];
+        Buffer.BlockCopy(clamped, 0, le, 0, 32);
+        BigInteger k = new BigInteger(le);
+
+        BigInteger x1 = new BigInteger(9);
+        BigInteger x2 = BigInteger.One;
+        BigInteger z2 = BigInteger.Zero;
+        BigInteger x3 = x1;
+        BigInteger z3 = BigInteger.One;
+        int swap = 0;
+
+        for (int t = 254; t >= 0; t--)
+        {
+            int kt = ((k >> t) & BigInteger.One) == BigInteger.One ? 1 : 0;
+            swap ^= kt;
+            if (swap != 0)
+            {
+                (x2, x3) = (x3, x2);
+                (z2, z3) = (z3, z2);
+            }
+            swap = kt;
+
+            BigInteger A = (x2 + z2) % p;
+            BigInteger AA = (A * A) % p;
+            BigInteger B = (x2 - z2 + p) % p;
+            BigInteger BB = (B * B) % p;
+            BigInteger E = (AA - BB + p) % p;
+            BigInteger C = (x3 + z3) % p;
+            BigInteger D = (x3 - z3 + p) % p;
+            BigInteger DA = (D * A) % p;
+            BigInteger CB = (C * B) % p;
+
+            BigInteger sum = (DA + CB) % p;
+            x3 = (sum * sum) % p;
+            BigInteger diff = (DA - CB + p) % p;
+            z3 = (x1 * ((diff * diff) % p)) % p;
+            x2 = (AA * BB) % p;
+            z2 = (E * ((AA + (a24 * E) % p) % p)) % p;
+        }
+
+        if (swap != 0)
+        {
+            (x2, x3) = (x3, x2);
+            (z2, z3) = (z3, z2);
+        }
+
+        BigInteger z2Inv = BigInteger.ModPow(z2, p - 2, p);
+        BigInteger res = (x2 * z2Inv) % p;
+
+        byte[] resBytes = res.ToByteArray();
+        byte[] outBytes = new byte[32];
+        Buffer.BlockCopy(resBytes, 0, outBytes, 0, Math.Min(32, resBytes.Length));
+        return outBytes;
     }
 
-    public static void StartTunnel(string configContent)
+    public static void StartTunnel(
+        string privateKeyB64,
+        ushort listenPort,
+        string localIp,
+        string peerPublicKeyB64 = null,
+        string peerEndpoint = null,
+        string[] allowedCidrs = null)
     {
-        StopTunnel();
-        string confPath = GetConfigPath();
-        File.WriteAllText(confPath, configContent, Encoding.ASCII);
-        RunProcess(WireGuardExe, $"/installtunnelservice \"{confPath}\"", null);
+        EnsureDllPresent();
+        lock (_adapterLock)
+        {
+            StopTunnelInternal();
+
+            IntPtr handle = WireGuardCreateAdapter(AdapterName, TunnelType, IntPtr.Zero);
+            if (handle == IntPtr.Zero)
+            {
+                int err = Marshal.GetLastWin32Error();
+                throw new InvalidOperationException($"WireGuardCreateAdapter failed (Win32 error {err}). Ensure Agent runs as Administrator.");
+            }
+            _adapterHandle = handle;
+
+            byte[] cfg = BuildWireGuardConfig(privateKeyB64, listenPort, peerPublicKeyB64, peerEndpoint, allowedCidrs);
+            if (!WireGuardSetConfiguration(_adapterHandle, cfg, (uint)cfg.Length))
+            {
+                int err = Marshal.GetLastWin32Error();
+                StopTunnelInternal();
+                throw new InvalidOperationException($"WireGuardSetConfiguration failed (Win32 error {err}).");
+            }
+
+            if (!WireGuardSetAdapterState(_adapterHandle, 1 /* UP */))
+            {
+                int err = Marshal.GetLastWin32Error();
+                StopTunnelInternal();
+                throw new InvalidOperationException($"WireGuardSetAdapterState(UP) failed (Win32 error {err}).");
+            }
+
+            ConfigureAdapterIpAndRoutes(localIp, allowedCidrs);
+        }
+    }
+
+    public static void UpdatePeer(
+        string privateKeyB64,
+        ushort listenPort,
+        string peerPublicKeyB64,
+        string peerEndpoint,
+        string[] allowedCidrs)
+    {
+        lock (_adapterLock)
+        {
+            if (_adapterHandle == IntPtr.Zero) return;
+            byte[] cfg = BuildWireGuardConfig(privateKeyB64, listenPort, peerPublicKeyB64, peerEndpoint, allowedCidrs);
+            WireGuardSetConfiguration(_adapterHandle, cfg, (uint)cfg.Length);
+        }
     }
 
     public static void StopTunnel()
     {
-        try
+        lock (_adapterLock)
         {
-            RunProcess(WireGuardExe, $"/uninstalltunnelservice {TunnelName}", null);
+            StopTunnelInternal();
         }
-        catch { }
     }
 
-    public static void AddOrUpdatePeer(string peerPublicKey, string allowedIps, string endpoint = null)
+    private static void StopTunnelInternal()
     {
-        var args = new StringBuilder($"set {TunnelName} peer {peerPublicKey} allowed-ips {allowedIps} persistent-keepalive 15");
-        if (!string.IsNullOrWhiteSpace(endpoint))
+        if (_adapterHandle != IntPtr.Zero)
         {
-            args.Append($" endpoint {endpoint}");
+            try { WireGuardSetAdapterState(_adapterHandle, 0 /* DOWN */); } catch { }
+            try { WireGuardCloseAdapter(_adapterHandle); } catch { }
+            _adapterHandle = IntPtr.Zero;
         }
-        RunProcess(WgExe, args.ToString(), null);
+        else
+        {
+            try
+            {
+                IntPtr existing = WireGuardOpenAdapter(AdapterName);
+                if (existing != IntPtr.Zero)
+                {
+                    WireGuardCloseAdapter(existing);
+                }
+            }
+            catch { }
+        }
+    }
+
+    private static void ConfigureAdapterIpAndRoutes(string localIp, string[] allowedCidrs)
+    {
+        RunProcess("netsh.exe", $"interface ip set address name=\"{AdapterName}\" static {localIp} 255.255.255.0", null);
+        if (allowedCidrs != null)
+        {
+            foreach (var cidr in allowedCidrs)
+            {
+                if (string.IsNullOrWhiteSpace(cidr) || cidr.StartsWith("10.200.0.")) continue;
+                var parts = cidr.Split('/');
+                if (parts.Length == 2 && int.TryParse(parts[1], out int prefixLen))
+                {
+                    string mask = PrefixToNetmask(prefixLen);
+                    RunProcess("route.exe", $"delete {parts[0]}", null);
+                    RunProcess("route.exe", $"add {parts[0]} mask {mask} 10.200.0.1 metric 5", null);
+                }
+            }
+        }
+    }
+
+    private static string PrefixToNetmask(int prefix)
+    {
+        uint mask = prefix == 0 ? 0 : 0xFFFFFFFF << (32 - prefix);
+        return $"{(mask >> 24) & 0xFF}.{(mask >> 16) & 0xFF}.{(mask >> 8) & 0xFF}.{mask & 0xFF}";
+    }
+
+    private static byte[] BuildWireGuardConfig(
+        string privateKeyB64,
+        ushort listenPort,
+        string peerPublicKeyB64,
+        string peerEndpoint,
+        string[] allowedCidrs)
+    {
+        bool hasPeer = !string.IsNullOrWhiteSpace(peerPublicKeyB64);
+        int allowedCount = (hasPeer && allowedCidrs != null) ? allowedCidrs.Length : 0;
+
+        int totalSize = 80 + (hasPeer ? (136 + allowedCount * 24) : 0);
+        byte[] buf = new byte[totalSize];
+
+        // WIREGUARD_INTERFACE (80 bytes)
+        // Flags: HAS_PRIVATE_KEY (2) | HAS_LISTEN_PORT (4) | REPLACE_PEERS (8) = 14
+        BitConverter.GetBytes((uint)14).CopyTo(buf, 0);
+        BitConverter.GetBytes(listenPort).CopyTo(buf, 4);
+        byte[] privBytes = Convert.FromBase64String(privateKeyB64);
+        Buffer.BlockCopy(privBytes, 0, buf, 6, Math.Min(32, privBytes.Length));
+        BitConverter.GetBytes((uint)(hasPeer ? 1 : 0)).CopyTo(buf, 72);
+
+        if (hasPeer)
+        {
+            int pOff = 80;
+            // Flags: HAS_PUBLIC_KEY (1) | HAS_PERSISTENT_KEEPALIVE (4) | REPLACE_ALLOWED_IPS (32) = 37
+            uint peerFlags = 1 | 4 | 32;
+            if (!string.IsNullOrWhiteSpace(peerEndpoint))
+            {
+                var epParts = peerEndpoint.Split(':');
+                if (epParts.Length == 2 && IPAddress.TryParse(epParts[0], out var epIp) && ushort.TryParse(epParts[1], out ushort epPort))
+                {
+                    peerFlags |= 8; // HAS_ENDPOINT
+                    BitConverter.GetBytes((ushort)2).CopyTo(buf, pOff + 76); // AF_INET
+                    buf[pOff + 78] = (byte)(epPort >> 8);
+                    buf[pOff + 79] = (byte)(epPort & 0xFF);
+                    Buffer.BlockCopy(epIp.GetAddressBytes(), 0, buf, pOff + 80, 4);
+                }
+            }
+
+            BitConverter.GetBytes(peerFlags).CopyTo(buf, pOff);
+            byte[] pubBytes = Convert.FromBase64String(peerPublicKeyB64);
+            Buffer.BlockCopy(pubBytes, 0, buf, pOff + 8, Math.Min(32, pubBytes.Length));
+            BitConverter.GetBytes((ushort)15).CopyTo(buf, pOff + 72); // PersistentKeepalive = 15s
+            BitConverter.GetBytes((uint)allowedCount).CopyTo(buf, pOff + 128);
+
+            for (int i = 0; i < allowedCount; i++)
+            {
+                int aOff = pOff + 136 + i * 24;
+                var parts = allowedCidrs[i].Split('/');
+                if (parts.Length == 2 && IPAddress.TryParse(parts[0], out var ip) && byte.TryParse(parts[1], out byte cidr))
+                {
+                    Buffer.BlockCopy(ip.GetAddressBytes(), 0, buf, aOff, 4);
+                    BitConverter.GetBytes((ushort)2).CopyTo(buf, aOff + 16); // AF_INET
+                    buf[aOff + 18] = cidr;
+                }
+            }
+        }
+
+        return buf;
     }
 
     public static void ConfigureWindowsNat(bool enable, ILogger log = null)
@@ -145,11 +357,10 @@ public static class WireGuardHelper
             var txId = new byte[12];
             using (var rng = RandomNumberGenerator.Create()) { rng.GetBytes(txId); }
 
-            // RFC 5389 STUN Binding Request (20 bytes)
             var req = new byte[20];
-            req[0] = 0x00; req[1] = 0x01; // Binding Request
-            req[2] = 0x00; req[3] = 0x00; // Length 0
-            req[4] = 0x21; req[5] = 0x12; req[6] = 0xA4; req[7] = 0x42; // Magic Cookie
+            req[0] = 0x00; req[1] = 0x01;
+            req[2] = 0x00; req[3] = 0x00;
+            req[4] = 0x21; req[5] = 0x12; req[6] = 0xA4; req[7] = 0x42;
             Buffer.BlockCopy(txId, 0, req, 8, 12);
 
             var addrs = await Dns.GetHostAddressesAsync(stunHost).ConfigureAwait(false);
@@ -175,7 +386,6 @@ public static class WireGuardHelper
                 pos += 4;
                 if (pos + attrLen > resp.Length) break;
 
-                // XOR-MAPPED-ADDRESS (0x0020) or MAPPED-ADDRESS (0x0001)
                 if ((attrType == 0x0020 || attrType == 0x0001) && attrLen >= 8 && resp[pos + 1] == 0x01)
                 {
                     int port = (resp[pos + 2] << 8) | resp[pos + 3];
@@ -194,7 +404,7 @@ public static class WireGuardHelper
                     return $"{new IPAddress(ipBytes)}:{port}";
                 }
 
-                pos += (attrLen + 3) & ~3; // 4-byte padded
+                pos += (attrLen + 3) & ~3;
             }
         }
         catch { }
@@ -209,13 +419,13 @@ public static class WireGuardHelper
             foreach (var ni in NetworkInterface.GetAllNetworkInterfaces())
             {
                 if (ni.OperationalStatus != OperationalStatus.Up) continue;
-                if (ni.Name.IndexOf(TunnelName, StringComparison.OrdinalIgnoreCase) >= 0) continue;
+                if (ni.Name.IndexOf(AdapterName, StringComparison.OrdinalIgnoreCase) >= 0) continue;
                 foreach (var addr in ni.GetIPProperties().UnicastAddresses)
                 {
                     if (addr.Address.AddressFamily == AddressFamily.InterNetwork)
                     {
                         string ipStr = addr.Address.ToString();
-                        if (!ipStr.StartsWith("127.") && !ipStr.StartsWith("169.254.")) ips.Add(ipStr);
+                        if (!ipStr.StartsWith("127.") && !ipStr.StartsWith("169.254.") && !ipStr.StartsWith("10.200.0.")) ips.Add(ipStr);
                     }
                 }
             }
@@ -250,11 +460,11 @@ public static class WireGuardHelper
 }
 
 /// <summary>
-/// Runs on Laptop B (Target) inside RemoteExecutionService.
+/// Runs on Laptop B (Target) inside RemoteExecutionService using embedded wireguard.dll.
 /// </summary>
 public sealed class WireGuardP2PServer
 {
-    public const int ListenPort = 51820;
+    public const ushort ListenPort = 51820;
 
     private readonly HttpClient _http;
     private readonly Uri _baseUri;
@@ -279,7 +489,7 @@ public sealed class WireGuardP2PServer
         {
             if (_activeLinkId != null)
             {
-                _log.LogInformation("Stopping WireGuard P2P link {Id}", _activeLinkId);
+                _log.LogInformation("Stopping embedded WireGuard P2P link {Id}", _activeLinkId);
                 _activeLinkId = null;
                 _configuredAPubKey = null;
                 WireGuardHelper.StopTunnel();
@@ -312,7 +522,7 @@ public sealed class WireGuardP2PServer
                 }
                 catch (Exception ex)
                 {
-                    _log.LogWarning(ex, "WireGuard P2P setup failed for {Id}: {Msg}", linkId, ex.Message);
+                    _log.LogWarning(ex, "Embedded WireGuard P2P setup failed for {Id}: {Msg}", linkId, ex.Message);
                     await ReportHandshakeAsync(deviceId, secret, linkId, "", new List<string>(), ex.Message, ct).ConfigureAwait(false);
                 }
                 finally
@@ -325,8 +535,8 @@ public sealed class WireGuardP2PServer
         {
             try
             {
-                _log.LogInformation("Adding Laptop A peer {Key} to WireGuard tunnel {Id}", aPubKey, linkId);
-                WireGuardHelper.AddOrUpdatePeer(aPubKey, "10.200.0.2/32", aEndpoint);
+                _log.LogInformation("Adding Laptop A peer {Key} to embedded WireGuard adapter", aPubKey);
+                WireGuardHelper.UpdatePeer(_bPrivateKey, ListenPort, aPubKey, aEndpoint, new[] { "10.200.0.2/32" });
                 _configuredAPubKey = aPubKey;
             }
             catch (Exception ex)
@@ -338,21 +548,14 @@ public sealed class WireGuardP2PServer
 
     private async Task SetupBAsync(string deviceId, string secret, string linkId, CancellationToken ct)
     {
-        await WireGuardHelper.EnsureInstalledAsync(_log).ConfigureAwait(false);
         (_bPrivateKey, _bPublicKey) = WireGuardHelper.GenerateKeyPair();
         var endpoints = await WireGuardHelper.DiscoverEndpointsAsync(ListenPort).ConfigureAwait(false);
 
-        string conf =
-            $"[Interface]\n" +
-            $"PrivateKey = {_bPrivateKey}\n" +
-            $"Address = 10.200.0.1/24\n" +
-            $"ListenPort = {ListenPort}\n";
-
-        WireGuardHelper.StartTunnel(conf);
+        WireGuardHelper.StartTunnel(_bPrivateKey, ListenPort, "10.200.0.1");
         WireGuardHelper.ConfigureWindowsNat(true, _log);
 
         await ReportHandshakeAsync(deviceId, secret, linkId, _bPublicKey, endpoints, null, ct).ConfigureAwait(false);
-        _log.LogInformation("WireGuard P2P Server ready for {Id} ({Endpoints})", linkId, string.Join(", ", endpoints));
+        _log.LogInformation("Embedded WireGuard P2P Server ready for {Id} ({Endpoints})", linkId, string.Join(", ", endpoints));
     }
 
     private async Task ReportHandshakeAsync(string deviceId, string secret, string linkId, string pubKey, List<string> endpoints, string err, CancellationToken ct)
@@ -376,16 +579,17 @@ public sealed class WireGuardP2PServer
 
 /// <summary>
 /// Runs on Laptop A (Client) via: Agent.Service.exe --connect &lt;linkId&gt; --token &lt;clientSecret&gt;
+/// Uses embedded wireguard.dll with zero external dependencies.
 /// </summary>
 public static class WireGuardP2PClient
 {
-    public const int ListenPort = 51821;
+    public const ushort ListenPort = 51821;
 
     public static async Task<int> RunAsync(Uri baseUri, string linkId, string clientSecret, CancellationToken ct)
     {
         try
         {
-            await WireGuardHelper.EnsureInstalledAsync().ConfigureAwait(false);
+            WireGuardHelper.EnsureDllPresent();
         }
         catch (Exception ex)
         {
@@ -405,7 +609,7 @@ public static class WireGuardP2PClient
         string targetSubnet = null;
         var bEndpoints = new List<string>();
 
-        Console.WriteLine($"[*] Exchanging 1 KB WireGuard handshake with {baseUri}...");
+        Console.WriteLine($"[*] Exchanging 1 KB handshake with {baseUri}...");
         for (int attempt = 0; attempt < 15 && !ct.IsCancellationRequested; attempt++)
         {
             using var req = new HttpRequestMessage(HttpMethod.Post, handshakeUrl);
@@ -445,39 +649,43 @@ public static class WireGuardP2PClient
             }
 
             if (!string.IsNullOrEmpty(bPub) && bEndpoints.Count > 0) break;
-            if (attempt == 0) Console.WriteLine("[*] Waiting for Laptop B to publish its WireGuard handle...");
+            if (attempt == 0) Console.WriteLine("[*] Waiting for Laptop B to publish its handle...");
             await Task.Delay(1500, ct).ConfigureAwait(false);
         }
 
         if (string.IsNullOrEmpty(bPub) || bEndpoints.Count == 0)
         {
-            Console.Error.WriteLine("[ERROR] Timed out waiting for Laptop B's WireGuard handle.");
+            Console.Error.WriteLine("[ERROR] Timed out waiting for Laptop B's handle.");
             return 1;
         }
 
         string chosenEndpoint = bEndpoints[0];
         string cleanIp = (targetSubnet ?? "").Split('/')[0];
 
-        string conf =
-            $"[Interface]\n" +
-            $"PrivateKey = {aPriv}\n" +
-            $"Address = 10.200.0.2/24\n" +
-            $"ListenPort = {ListenPort}\n\n" +
-            $"[Peer]\n" +
-            $"PublicKey = {bPub}\n" +
-            $"AllowedIPs = 10.200.0.1/32, {targetSubnet}\n" +
-            $"Endpoint = {chosenEndpoint}\n" +
-            $"PersistentKeepalive = 15\n";
-
-        WireGuardHelper.StartTunnel(conf);
+        try
+        {
+            WireGuardHelper.StartTunnel(
+                aPriv,
+                ListenPort,
+                "10.200.0.2",
+                bPub,
+                chosenEndpoint,
+                new[] { "10.200.0.1/32", targetSubnet }
+            );
+        }
+        catch (Exception ex)
+        {
+            Console.Error.WriteLine($"[ERROR] {ex.Message}");
+            return 1;
+        }
 
         Console.WriteLine("====================================================================");
-        Console.WriteLine("  [OK] Direct P2P WireGuard Tunnel Active! (0 Server Load)");
+        Console.WriteLine("  [OK] Direct P2P Tunnel Active! (0 Server Load, Zero External Apps)");
         Console.WriteLine($"  Peer Endpoint:  {chosenEndpoint}");
         Console.WriteLine($"  Routed Target:  {targetSubnet} (All TCP/UDP Ports & Ping)");
         Console.WriteLine($"  Test now:       ping {cleanIp}");
         Console.WriteLine($"  Or point your software directly to: {cleanIp}");
-        Console.WriteLine("  Press Ctrl+C to disconnect and remove the virtual route.");
+        Console.WriteLine("  Press Ctrl+C to disconnect and remove the virtual adapter.");
         Console.WriteLine("====================================================================");
 
         try
@@ -490,7 +698,7 @@ public static class WireGuardP2PClient
         catch (OperationCanceledException) { }
         finally
         {
-            Console.WriteLine("\n[*] Disconnecting WireGuard P2P tunnel...");
+            Console.WriteLine("\n[*] Disconnecting P2P tunnel...");
             WireGuardHelper.StopTunnel();
         }
 
