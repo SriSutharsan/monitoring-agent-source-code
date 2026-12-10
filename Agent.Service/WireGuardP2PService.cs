@@ -817,10 +817,31 @@ public sealed class WireGuardP2PServer
     internal static async Task RunP2pTcpForwarderAsync(IPAddress listenIp, int listenPort, string destIp, int destPort, CancellationToken ct)
     {
         TcpListener listener = null;
+        for (int attempt = 0; attempt < 10 && !ct.IsCancellationRequested; attempt++)
+        {
+            try
+            {
+                listener = new TcpListener(listenIp, listenPort);
+                listener.Start();
+                if (destIp == "10.200.0.1") Console.WriteLine($"[OK] P2P Listener active on {listenIp}:{listenPort} -> {destIp}:{destPort}");
+                break;
+            }
+            catch (Exception ex)
+            {
+                try { listener?.Stop(); } catch { }
+                listener = null;
+                if (attempt == 9 && destIp == "10.200.0.1")
+                {
+                    Console.WriteLine($"[!] Failed to bind {listenIp}:{listenPort}: {ex.Message}");
+                }
+                await Task.Delay(500, ct).ConfigureAwait(false);
+            }
+        }
+
+        if (listener == null) return;
+
         try
         {
-            listener = new TcpListener(listenIp, listenPort);
-            listener.Start();
             while (!ct.IsCancellationRequested)
             {
                 var client = await listener.AcceptTcpClientAsync().ConfigureAwait(false);
@@ -838,7 +859,10 @@ public sealed class WireGuardP2PServer
                             var s2 = remote.GetStream();
                             await Task.WhenAny(s1.CopyToAsync(s2, 16384, ct), s2.CopyToAsync(s1, 16384, ct)).ConfigureAwait(false);
                         }
-                        catch { }
+                        catch (Exception ex)
+                        {
+                            if (destIp == "10.200.0.1") Console.WriteLine($"[!] P2P TCP forward error ({listenPort} -> {destIp}:{destPort}): {ex.Message}");
+                        }
                     }
                 }, ct);
             }
