@@ -752,9 +752,25 @@ public sealed class WireGuardP2PServer
         {
             try
             {
-                _log.LogInformation("Adding Laptop A peer {Key} to embedded WireGuard adapter", aPubKey);
+                _log.LogInformation("Adding Laptop A peer {Key} to embedded WireGuard adapter (endpoints: {Eps})", aPubKey, string.Join(", ", aEndpointsList));
                 WireGuardHelper.UpdatePeer(_bPrivateKey, ListenPort, aPubKey, aEndpoint, new[] { "10.200.0.2/32" });
                 _configuredAPubKey = aPubKey;
+
+                if (aEndpointsList.Count > 1)
+                {
+                    _ = Task.Run(async () =>
+                    {
+                        int idx = Math.Max(0, aEndpointsList.IndexOf(aEndpoint));
+                        while (_activeLinkId == linkId && _configuredAPubKey == aPubKey && !ct.IsCancellationRequested)
+                        {
+                            await Task.Delay(3000, ct).ConfigureAwait(false);
+                            var (_, _, hs) = WireGuardHelper.GetPeerStats();
+                            if (hs > 0) break;
+                            idx = (idx + 1) % aEndpointsList.Count;
+                            WireGuardHelper.UpdatePeer(_bPrivateKey, ListenPort, aPubKey, aEndpointsList[idx], new[] { "10.200.0.2/32" });
+                        }
+                    }, ct);
+                }
             }
             catch (Exception ex)
             {
@@ -931,7 +947,7 @@ public static class WireGuardP2PClient
                         ticksNoHandshake = 0;
                         epIndex = (epIndex + 1) % bEndpoints.Count;
                         string nextEp = bEndpoints[epIndex];
-                        Console.WriteLine($"[*] No handshake yet on {chosenEndpoint}, trying alternate endpoint: {nextEp}");
+                        Console.WriteLine($"[*] No handshake yet on {chosenEndpoint} (Tx: {tx} B, Rx: {rx} B), trying alternate: {nextEp}");
                         chosenEndpoint = nextEp;
                         WireGuardHelper.UpdatePeer(aPriv, ListenPort, bPub, nextEp, new[] { "10.200.0.1/32", targetSubnet });
                     }
