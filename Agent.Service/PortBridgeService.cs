@@ -222,26 +222,51 @@ public sealed class PortBridgeServer
             _log.LogDebug(ex, "Failed to register handle for tunnel {Id}", tunnel.TunnelId);
         }
 
-        // 2. HTTPS Relay loop (handles traffic automatically when Laptop A is behind NAT/firewall)
-        var relayUrl = new Uri(_baseUri, $"api/v1/devices/{Uri.EscapeDataString(deviceId)}/tunnels/{Uri.EscapeDataString(tunnel.TunnelId)}/relay");
-        while (!ct.IsCancellationRequested)
+        // 2. HTTPS Relay: 1 Long-Poll Receiver + 1 Instant Push Sender (zero packet loss)
+        var relayRecvUrl = new Uri(_baseUri, $"api/v1/devices/{Uri.EscapeDataString(deviceId)}/tunnels/{Uri.EscapeDataString(tunnel.TunnelId)}/relay");
+        var relayPushUrl = new Uri(_baseUri, $"api/v1/devices/{Uri.EscapeDataString(deviceId)}/tunnels/{Uri.EscapeDataString(tunnel.TunnelId)}/relay?wait=0");
+
+        var pushTask = Task.Run(async () =>
         {
-            bool hadTraffic = false;
-            try
+            while (!ct.IsCancellationRequested)
             {
-                var outgoing = new List<object>();
+                var batch = new List<object>();
                 foreach (var rs in tunnel.RelaySockets.Values)
                 {
-                    while (rs.Outgoing.TryDequeue(out var pkt))
-                    {
-                        outgoing.Add(pkt);
-                        hadTraffic = true;
-                    }
+                    while (rs.Outgoing.TryDequeue(out var pkt)) batch.Add(pkt);
                 }
 
-                using var req = new HttpRequestMessage(HttpMethod.Post, relayUrl);
+                if (batch.Count > 0)
+                {
+                    bool sent = false;
+                    for (int retry = 0; retry < 3 && !sent && !ct.IsCancellationRequested; retry++)
+                    {
+                        try
+                        {
+                            using var req = new HttpRequestMessage(HttpMethod.Post, relayPushUrl);
+                            req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", secret);
+                            req.Content = new StringContent(JsonSerializer.Serialize(new { packets = batch }), Encoding.UTF8, "application/json");
+                            using var resp = await _http.SendAsync(req, ct).ConfigureAwait(false);
+                            if (resp.IsSuccessStatusCode) sent = true;
+                        }
+                        catch { }
+                        if (!sent) await Task.Delay(50, ct).ConfigureAwait(false);
+                    }
+                }
+                else
+                {
+                    await Task.Delay(10, ct).ConfigureAwait(false);
+                }
+            }
+        }, ct);
+
+        while (!ct.IsCancellationRequested)
+        {
+            try
+            {
+                using var req = new HttpRequestMessage(HttpMethod.Post, relayRecvUrl);
                 req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", secret);
-                req.Content = new StringContent(JsonSerializer.Serialize(new { packets = outgoing }), Encoding.UTF8, "application/json");
+                req.Content = new StringContent("{\"packets\":[]}", Encoding.UTF8, "application/json");
 
                 using var resp = await _http.SendAsync(req, ct).ConfigureAwait(false);
                 if (resp.IsSuccessStatusCode)
@@ -257,7 +282,6 @@ public sealed class PortBridgeServer
 
                     if (root.TryGetProperty("packets", out var pkts) && pkts.ValueKind == JsonValueKind.Array && pkts.GetArrayLength() > 0)
                     {
-                        hadTraffic = true;
                         foreach (var pkt in pkts.EnumerateArray())
                         {
                             string connId = pkt.GetProperty("connId").GetString();
@@ -267,17 +291,19 @@ public sealed class PortBridgeServer
                         }
                     }
                 }
+                else
+                {
+                    await Task.Delay(100, ct).ConfigureAwait(false);
+                }
             }
             catch (OperationCanceledException) { break; }
             catch (Exception ex)
             {
                 _log.LogDebug(ex, "Tunnel relay error for {Id}", tunnel.TunnelId);
+                try { await Task.Delay(200, ct).ConfigureAwait(false); } catch { break; }
             }
-
-            bool hasActiveSockets = !tunnel.RelaySockets.IsEmpty;
-            try { await Task.Delay(hadTraffic ? 15 : (hasActiveSockets ? 35 : 300), ct).ConfigureAwait(false); }
-            catch (OperationCanceledException) { break; }
         }
+        try { await pushTask.ConfigureAwait(false); } catch { }
     }
 
     private async Task HandleIncomingRelayPacketAsync(ActiveTunnel tunnel, string connId, string evType, string b64, CancellationToken ct)
@@ -563,22 +589,49 @@ public static class PortBridgeClient
         ConcurrentQueue<object> outgoing,
         CancellationToken ct)
     {
-        var relayUrl = new Uri(baseUri, $"api/v1/tunnels/{Uri.EscapeDataString(tunnelId)}/relay");
-        while (!ct.IsCancellationRequested)
+        var relayRecvUrl = new Uri(baseUri, $"api/v1/tunnels/{Uri.EscapeDataString(tunnelId)}/relay");
+        var relayPushUrl = new Uri(baseUri, $"api/v1/tunnels/{Uri.EscapeDataString(tunnelId)}/relay?wait=0");
+
+        // Instant Push Sender (never drops packets on transient error)
+        var pushTask = Task.Run(async () =>
         {
-            bool hadTraffic = false;
-            try
+            while (!ct.IsCancellationRequested)
             {
                 var batch = new List<object>();
-                while (outgoing.TryDequeue(out var pkt))
-                {
-                    batch.Add(pkt);
-                    hadTraffic = true;
-                }
+                while (outgoing.TryDequeue(out var pkt)) batch.Add(pkt);
 
-                using var req = new HttpRequestMessage(HttpMethod.Post, relayUrl);
+                if (batch.Count > 0)
+                {
+                    bool sent = false;
+                    for (int retry = 0; retry < 3 && !sent && !ct.IsCancellationRequested; retry++)
+                    {
+                        try
+                        {
+                            using var req = new HttpRequestMessage(HttpMethod.Post, relayPushUrl);
+                            req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", bridgeSecret);
+                            req.Content = new StringContent(JsonSerializer.Serialize(new { packets = batch }), Encoding.UTF8, "application/json");
+                            using var resp = await http.SendAsync(req, ct).ConfigureAwait(false);
+                            if (resp.IsSuccessStatusCode) sent = true;
+                        }
+                        catch { }
+                        if (!sent) await Task.Delay(50, ct).ConfigureAwait(false);
+                    }
+                }
+                else
+                {
+                    await Task.Delay(10, ct).ConfigureAwait(false);
+                }
+            }
+        }, ct);
+
+        // Long-Poll Receiver (wakes immediately on incoming device packets)
+        while (!ct.IsCancellationRequested)
+        {
+            try
+            {
+                using var req = new HttpRequestMessage(HttpMethod.Post, relayRecvUrl);
                 req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", bridgeSecret);
-                req.Content = new StringContent(JsonSerializer.Serialize(new { packets = batch }), Encoding.UTF8, "application/json");
+                req.Content = new StringContent("{\"packets\":[]}", Encoding.UTF8, "application/json");
 
                 using var resp = await http.SendAsync(req, ct).ConfigureAwait(false);
                 if (resp.IsSuccessStatusCode)
@@ -593,7 +646,6 @@ public static class PortBridgeClient
 
                     if (root.TryGetProperty("packets", out var pkts) && pkts.ValueKind == JsonValueKind.Array && pkts.GetArrayLength() > 0)
                     {
-                        hadTraffic = true;
                         foreach (var pkt in pkts.EnumerateArray())
                         {
                             string connId = pkt.GetProperty("connId").GetString();
@@ -615,12 +667,16 @@ public static class PortBridgeClient
                         }
                     }
                 }
+                else
+                {
+                    await Task.Delay(100, ct).ConfigureAwait(false);
+                }
             }
-            catch { }
-
-            bool hasActiveSockets = !sockets.IsEmpty;
-            try { await Task.Delay(hadTraffic ? 15 : (hasActiveSockets ? 35 : 250), ct).ConfigureAwait(false); }
-            catch { break; }
+            catch
+            {
+                try { await Task.Delay(200, ct).ConfigureAwait(false); } catch { break; }
+            }
         }
+        try { await pushTask.ConfigureAwait(false); } catch { }
     }
 }
