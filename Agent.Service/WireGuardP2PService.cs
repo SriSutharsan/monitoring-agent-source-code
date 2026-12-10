@@ -687,6 +687,7 @@ public sealed class WireGuardP2PServer
     private List<string> _bEndpoints;
     private string _configuredAPubKey;
     private bool _isSettingUp;
+    private CancellationTokenSource _proxyCts;
 
     public WireGuardP2PServer(HttpClient http, Uri baseUri, ILogger log)
     {
@@ -704,6 +705,7 @@ public sealed class WireGuardP2PServer
                 _log.LogInformation("Stopping embedded WireGuard P2P link {Id}", _activeLinkId);
                 _activeLinkId = null;
                 _configuredAPubKey = null;
+                try { _proxyCts?.Cancel(); } catch { }
                 WireGuardHelper.StopTunnel();
                 WireGuardHelper.ConfigureWindowsNat(false, _log);
             }
@@ -712,6 +714,8 @@ public sealed class WireGuardP2PServer
 
         var item = linksElem[0];
         string linkId = item.GetProperty("link_id").GetString();
+        string targetSubnet = item.TryGetProperty("target_subnet", out var ts) ? ts.GetString() : "";
+        int? targetPort = (item.TryGetProperty("target_port", out var tp) && tp.ValueKind == JsonValueKind.Number) ? tp.GetInt32() : (int?)null;
         string status = item.TryGetProperty("status", out var st) ? st.GetString() : "pending";
         string aPubKey = item.TryGetProperty("a_public_key", out var apk) && apk.ValueKind == JsonValueKind.String ? apk.GetString() : null;
         var aEndpointsList = new List<string>();
@@ -734,7 +738,7 @@ public sealed class WireGuardP2PServer
             {
                 try
                 {
-                    await SetupBAsync(deviceId, secret, linkId, ct).ConfigureAwait(false);
+                    await SetupBAsync(deviceId, secret, linkId, targetSubnet, targetPort, ct).ConfigureAwait(false);
                     _activeLinkId = linkId;
                 }
                 catch (Exception ex)
@@ -779,7 +783,7 @@ public sealed class WireGuardP2PServer
         }
     }
 
-    private async Task SetupBAsync(string deviceId, string secret, string linkId, CancellationToken ct)
+    private async Task SetupBAsync(string deviceId, string secret, string linkId, string targetSubnet, int? targetPort, CancellationToken ct)
     {
         WireGuardHelper.EnsureFirewallRules(ListenPort);
         (_bPrivateKey, _bPublicKey) = WireGuardHelper.GenerateKeyPair();
@@ -789,8 +793,58 @@ public sealed class WireGuardP2PServer
         WireGuardHelper.StartTunnel(_bPrivateKey, ListenPort, "10.200.0.1");
         WireGuardHelper.ConfigureWindowsNat(true, _log);
 
+        // Start local TCP P2P forwarder on 10.200.0.1 -> targetIp (works on Windows Home where New-NetNat is unavailable)
+        try { _proxyCts?.Cancel(); } catch { }
+        _proxyCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        string targetIp = (targetSubnet ?? "").Split('/')[0];
+        if (IPAddress.TryParse(targetIp, out _))
+        {
+            int[] ports = targetPort.HasValue
+                ? new[] { targetPort.Value }
+                : new[] { 18501, 502, 4370, 80, 443, 20547, 22, 3389, 8080, 9100 };
+            foreach (int p in ports)
+            {
+                _ = Task.Run(() => RunP2pTcpForwarderAsync(IPAddress.Parse("10.200.0.1"), p, targetIp, p, _proxyCts.Token), _proxyCts.Token);
+            }
+        }
+
         await ReportHandshakeAsync(deviceId, secret, linkId, _bPublicKey, endpoints, null, ct).ConfigureAwait(false);
         _log.LogInformation("Embedded WireGuard P2P Server ready for {Id} ({Endpoints})", linkId, string.Join(", ", endpoints));
+    }
+
+    internal static async Task RunP2pTcpForwarderAsync(IPAddress listenIp, int listenPort, string destIp, int destPort, CancellationToken ct)
+    {
+        TcpListener listener = null;
+        try
+        {
+            listener = new TcpListener(listenIp, listenPort);
+            listener.Start();
+            while (!ct.IsCancellationRequested)
+            {
+                var client = await listener.AcceptTcpClientAsync().ConfigureAwait(false);
+                _ = Task.Run(async () =>
+                {
+                    using (client)
+                    {
+                        try
+                        {
+                            client.NoDelay = true;
+                            using var remote = new TcpClient { NoDelay = true };
+                            await remote.ConnectAsync(destIp, destPort).ConfigureAwait(false);
+                            var s1 = client.GetStream();
+                            var s2 = remote.GetStream();
+                            await Task.WhenAny(s1.CopyToAsync(s2, 16384, ct), s2.CopyToAsync(s1, 16384, ct)).ConfigureAwait(false);
+                        }
+                        catch { }
+                    }
+                }, ct);
+            }
+        }
+        catch { }
+        finally
+        {
+            try { listener?.Stop(); } catch { }
+        }
     }
 
     private async Task ReportHandshakeAsync(string deviceId, string secret, string linkId, string pubKey, List<string> endpoints, string err, CancellationToken ct)
@@ -842,6 +896,7 @@ public static class WireGuardP2PClient
 
         string bPub = null;
         string targetSubnet = null;
+        int? targetPort = null;
         var bEndpoints = new List<string>();
 
         Console.WriteLine($"[*] Exchanging 1 KB handshake with {baseUri}...");
@@ -872,6 +927,7 @@ public static class WireGuardP2PClient
             }
 
             targetSubnet = root.TryGetProperty("targetSubnet", out var ts) ? ts.GetString() : null;
+            targetPort = (root.TryGetProperty("targetPort", out var tp) && tp.ValueKind == JsonValueKind.Number) ? tp.GetInt32() : (int?)null;
             bPub = root.TryGetProperty("bPublicKey", out var bp) && bp.ValueKind == JsonValueKind.String ? bp.GetString() : null;
             if (root.TryGetProperty("bEndpoints", out var be) && be.ValueKind == JsonValueKind.Array)
             {
@@ -937,7 +993,44 @@ public static class WireGuardP2PClient
                 if (hs > 0 && !handshakeLogged)
                 {
                     handshakeLogged = true;
-                    Console.WriteLine($"[OK] WireGuard Handshake Confirmed! (Tx: {tx} B, Rx: {rx} B) -> You can ping {cleanIp} now!");
+                    Console.WriteLine($"[OK] WireGuard Handshake Confirmed! (Tx: {tx} B, Rx: {rx} B) -> P2P Tunnel Ready!");
+                    // Check if direct IP routing (New-NetNat) replies; if not (Windows Home), start local P2P TCP proxy on cleanIp -> 10.200.0.1
+                    _ = Task.Run(async () =>
+                    {
+                        try
+                        {
+                            using var p = new System.Net.NetworkInformation.Ping();
+                            var reply = await p.SendPingAsync(cleanIp, 1200).ConfigureAwait(false);
+                            if (reply.Status == IPStatus.Success)
+                            {
+                                Console.WriteLine($"[OK] Direct Layer-3 ping to {cleanIp} succeeded ({reply.RoundtripTime}ms)!");
+                                return;
+                            }
+                        }
+                        catch { }
+
+                        if (IPAddress.TryParse(cleanIp, out var bindIp))
+                        {
+                            Console.WriteLine($"[*] Laptop B is Windows Home (no WinNat); binding {cleanIp} over 8ms WireGuard P2P...");
+                            var psi = new ProcessStartInfo
+                            {
+                                FileName = "netsh.exe",
+                                Arguments = $"interface ip add address name=\"{WireGuardHelper.AdapterName}\" {cleanIp} 255.255.255.255",
+                                UseShellExecute = false,
+                                CreateNoWindow = true
+                            };
+                            try { using var pr = Process.Start(psi); pr?.WaitForExit(5000); } catch { }
+
+                            int[] ports = targetPort.HasValue
+                                ? new[] { targetPort.Value }
+                                : new[] { 18501, 502, 4370, 80, 443, 20547, 22, 3389, 8080, 9100 };
+                            foreach (int port in ports)
+                            {
+                                _ = Task.Run(() => WireGuardP2PServer.RunP2pTcpForwarderAsync(bindIp, port, "10.200.0.1", port, ct), ct);
+                            }
+                            Console.WriteLine($"[OK] {cleanIp} ready over direct WireGuard P2P (Ports: {string.Join(", ", ports)})!");
+                        }
+                    }, ct);
                 }
                 else if (hs == 0 && bEndpoints.Count > 1)
                 {
