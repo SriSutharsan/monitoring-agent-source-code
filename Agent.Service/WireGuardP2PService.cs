@@ -83,6 +83,8 @@ public static class WireGuardHelper
             RunProcess("netsh.exe", $"advfirewall firewall add rule name=\"EndpointRMM_WG_{udpPort}\" dir=in action=allow protocol=UDP localport={udpPort}", null);
             RunProcess("netsh.exe", $"advfirewall firewall delete rule name=\"EndpointRMM_ICMP\"", null);
             RunProcess("netsh.exe", $"advfirewall firewall add rule name=\"EndpointRMM_ICMP\" dir=in action=allow protocol=icmpv4:8,any", null);
+            RunProcess("netsh.exe", $"advfirewall firewall delete rule name=\"EndpointRMM_WG_TCP_In\"", null);
+            RunProcess("netsh.exe", $"advfirewall firewall add rule name=\"EndpointRMM_WG_TCP_In\" dir=in action=allow protocol=TCP localip=10.200.0.1", null);
         }
         catch { }
     }
@@ -831,6 +833,7 @@ public sealed class WireGuardP2PServer
                             client.NoDelay = true;
                             using var remote = new TcpClient { NoDelay = true };
                             await remote.ConnectAsync(destIp, destPort).ConfigureAwait(false);
+                            if (destIp == "10.200.0.1") Console.WriteLine($"[+] P2P TCP connected on port {listenPort} -> Laptop B");
                             var s1 = client.GetStream();
                             var s2 = remote.GetStream();
                             await Task.WhenAny(s1.CopyToAsync(s2, 16384, ct), s2.CopyToAsync(s1, 16384, ct)).ConfigureAwait(false);
